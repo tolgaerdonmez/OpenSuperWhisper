@@ -626,7 +626,11 @@ struct IndicatorWindow: View {
     /// match, *non-animated* (see `.onPreferenceChange` below for why), and anchors the pill's
     /// bottom edge rather than the window's bottom so a card hanging below grows downward.
     var onContentResize: (CGSize, CGFloat) -> Void = { _, _ in }
+    /// Tells the manager when this take switched between the normal indicator and the
+    /// cursor-only caption, and whether the anchored card should be on screen.
+    var onCursorPresentation: (CursorCaptionPresentation) -> Void = { _ in }
     @ObservedObject private var streaming = StreamingTranscriptionController.shared
+    @ObservedObject private var cursorMode = CursorCaptionMode.shared
     @ObservedObject private var notch = NotchTuning.shared
     // Surfaces how many earlier clips are still transcribing in the background, so starting a new
     // recording while others are queued shows the backlog. (parallel-recording #3)
@@ -786,12 +790,56 @@ struct IndicatorWindow: View {
                                      bottomRadius: CGFloat(notch.bottomRadius))
     }
 
+    /// Whether any streamed words exist, regardless of the bubble layout's `.liveText` switch:
+    /// the cursor caption mode is its own way of showing the live text.
+    private var hasStreamedWords: Bool {
+        !streaming.confirmedText.isEmpty || !streaming.volatileText.isEmpty
+    }
+
+    private var cursorPresentation: CursorCaptionPresentation {
+        CursorCaptionState.presentation(enabled: cursorMode.enabled,
+                                        state: viewModel.state,
+                                        hasWords: hasStreamedWords,
+                                        isConfirmingCancel: viewModel.isConfirmingCancel)
+    }
+
+    private func reportCursorPresentation(_ presentation: CursorCaptionPresentation) {
+        onCursorPresentation(presentation)
+    }
+
     var body: some View {
-        if let geometry = notchGeometry {
-            notchBubble(geometry)
-        } else {
-            classicBubble.simultaneousGesture(bubbleDrag)
+        let presentation = cursorPresentation
+        Group {
+            switch presentation {
+            case .standard, .messageBubble:
+                if let geometry = notchGeometry {
+                    notchBubble(geometry)
+                } else {
+                    classicBubble.simultaneousGesture(bubbleDrag)
+                }
+            case .cursorOnly(let showsCard):
+                cursorCaptionOnly(showsCard: showsCard)
+            }
         }
+        .onAppear { reportCursorPresentation(presentation) }
+        .onChange(of: presentation) { _, newValue in reportCursorPresentation(newValue) }
+    }
+
+    /// The whole indicator in cursor mode: no pill, no controls, no notch — only the existing
+    /// Liquid Glass caption card, placed by the manager just above the caret/field/pointer.
+    private func cursorCaptionOnly(showsCard: Bool) -> some View {
+        let style: IndicatorLiveCaptionCard.Style = uiTheme == .liquidGlass ? .liquidGlass : .legacy
+        return IndicatorLiveCaptionCard(confirmed: streaming.confirmedText,
+                                        volatile: streaming.volatileText,
+                                        style: style,
+                                        minWidth: CursorCaptionCardLayout.minWidth,
+                                        visible: showsCard && viewModel.isVisible,
+                                        topInset: 0)
+            .fixedSize()
+            .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
+                reportContentLayout(size: size, belowBubble: 0)
+            }
+            .onAppear { viewModel.isVisible = true }
     }
 
     /// Moves the bubble with the pointer while it is held down. The panel is "movable by window

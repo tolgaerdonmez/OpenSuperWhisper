@@ -51,6 +51,7 @@ final class DefaultsKeySnapshotTests: XCTestCase {
         "cohereModel",
         "contextAwareModelMode",
         "crashReportMode",
+        "cursorStreamingCaption",
         "customDictionaryData",
         "customDictionaryEnabled",
         "customWritingStylesData",
@@ -265,6 +266,7 @@ final class DefaultsKeySnapshotTests: XCTestCase {
         assertWrites("postRecordHookEnabled") { prefs.postRecordHookEnabled = true }
         assertWrites("postRecordHookCommand") { prefs.postRecordHookCommand = "true" }
         assertWrites("textScale") { prefs.textScale = 1.25 }
+        assertWrites("cursorStreamingCaption") { prefs.cursorStreamingCaption = true }
         assertWrites("indicatorPosition") { prefs.indicatorPosition = "top" }
         assertWrites("uiTheme") { prefs.uiTheme = "legacy" }
         assertWrites("glassBubbleSize") { prefs.glassBubbleSize = 1 }
@@ -447,6 +449,7 @@ final class DefaultsKeySnapshotTests: XCTestCase {
         XCTAssertEqual(prefs.postRecordHookEnabled, false)
         XCTAssertEqual(prefs.postRecordHookCommand, "")
         XCTAssertEqual(prefs.textScale, 1.0)
+        XCTAssertEqual(prefs.cursorStreamingCaption, false)
         XCTAssertEqual(prefs.indicatorPosition, "cursor")
         XCTAssertEqual(prefs.uiTheme, "system")
         XCTAssertEqual(prefs.glassBubbleSize, 0.8)

@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import ApplicationServices
 import OpenSuperWhisperCore
 
 /// Settings → Dictation: what starts and stops a dictation, the microphone and language, and
@@ -12,6 +13,10 @@ struct DictationRubric: View {
     /// an event tap, which needs Input Monitoring. Mirrored in state because the trigger lists
     /// live in preferences, which SwiftUI does not observe.
     @State private var modifierTrigger: String?
+    /// Asked directly rather than through `PermissionsManager` because the Debug build reports
+    /// Accessibility as granted so its own gate does not block development. This row must say
+    /// the truth on the build the user is actually trying.
+    @State private var accessibilityTrusted = AXIsProcessTrusted()
 
     static let searchEntries: [SettingsSearchEntry] = [
         .init(title: "To dictate", rubric: .dictation,
@@ -48,6 +53,8 @@ struct DictationRubric: View {
               keywords: "sound chime beep son bip"),
         .init(title: "Live text", rubric: .dictation,
               keywords: "live transcription preview streaming texte en direct aperçu parakeet"),
+        .init(title: "Show live text at cursor", rubric: .dictation,
+              keywords: "cursor caret focused field input bubble accessibility live text streaming curseur champ focus"),
         .init(title: "Type directly into the app", rubric: .dictation, advanced: true,
               keywords: "stream insert cursor écrire directement curseur"),
         .init(title: "Pause music", rubric: .dictation,
@@ -72,6 +79,13 @@ struct DictationRubric: View {
         .onAppear(perform: refreshModifierTrigger)
         .onReceive(NotificationCenter.default.publisher(for: .hotkeySettingsChanged)) { _ in
             refreshModifierTrigger()
+        }
+        .task {
+            while !Task.isCancelled {
+                let trusted = AXIsProcessTrusted()
+                if trusted != accessibilityTrusted { accessibilityTrusted = trusted }
+                try? await Task.sleep(for: .seconds(1))
+            }
         }
     }
 
@@ -317,6 +331,15 @@ struct DictationRubric: View {
 
     private var hasLiveText: Bool { EngineCapabilities.supportsLiveText(engine: viewModel.selectedEngine) }
 
+    /// The cursor caption only has words to draw when a streaming engine and Live text are on.
+    private var canShowAtCursor: Bool { hasLiveText && viewModel.liveTranscriptionEnabled }
+
+    private var cursorStreamingHint: LocalizedStringKey {
+        guard hasLiveText else { return "Only Parakeet and TinyASR stream words." }
+        guard viewModel.liveTranscriptionEnabled else { return "Turn on Live text first." }
+        return "Shows the live transcription at the focused field or pointer instead of the bubble. Needs Accessibility to find the caret; the finished text still pastes as usual."
+    }
+
     private var whileDictatingGroup: some View {
         SettingsGroup("While dictating") {
             SettingRow("Sound at start", hint: "Also plays when a recording is locked hands-free.") {
@@ -331,6 +354,19 @@ struct DictationRubric: View {
                 SSwitch(isOn: $viewModel.liveTranscriptionEnabled)
                     .disabled(!hasLiveText)
                     .opacity(hasLiveText ? 1 : 0.5)
+            }
+            SettingRow("Show live text at cursor",
+                       hint: cursorStreamingHint,
+                       badge: ("Streaming", .engine)) {
+                SSwitch(isOn: $viewModel.cursorStreamingCaption)
+                    .disabled(!canShowAtCursor)
+                    .opacity(canShowAtCursor ? 1 : 0.5)
+            }
+            if viewModel.cursorStreamingCaption && !accessibilityTrusted {
+                SettingNotice("Live text at cursor needs Accessibility to find the focused field or caret. Until it is allowed, the caption follows the pointer instead.") {
+                    Button("Open macOS settings") { openPrivacyPane("Privacy_Accessibility") }
+                        .buttonStyle(.sDanger)
+                }
             }
             SettingRow("Type directly into the app",
                        hint: "Inserts confirmed words at the cursor while you dictate. Dictionary and style apply at the end.",

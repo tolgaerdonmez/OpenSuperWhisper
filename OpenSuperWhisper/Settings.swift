@@ -429,6 +429,14 @@ class SettingsViewModel: ObservableObject {
         }
     }
 
+    /// Show streamed words at the focused field/pointer instead of the bubble. Off by default.
+    @Published var cursorStreamingCaption: Bool {
+        didSet {
+            AppPreferences.shared.cursorStreamingCaption = cursorStreamingCaption
+            CursorCaptionMode.shared.setEnabled(cursorStreamingCaption)
+        }
+    }
+
     @Published var useAsianAutocorrect: Bool {
         didSet {
             AppPreferences.shared.useAsianAutocorrect = useAsianAutocorrect
@@ -1130,6 +1138,8 @@ class SettingsViewModel: ObservableObject {
         self.remoteFallbackEnabled = prefs.remoteFallbackEnabled
         self.remoteFallbackModel = prefs.remoteFallbackModel
         self.liveTranscriptionEnabled = prefs.liveTranscriptionEnabled
+        self.cursorStreamingCaption = prefs.cursorStreamingCaption
+        CursorCaptionMode.shared.refreshFromPreferences()
         self.useAsianAutocorrect = prefs.useAsianAutocorrect
         self.modifierOnlyHotkey = ModifierKey(rawValue: prefs.modifierOnlyHotkey) ?? .none
         self.mouseButtonHotkey = MouseButton(rawValue: prefs.mouseButtonHotkey) ?? .none

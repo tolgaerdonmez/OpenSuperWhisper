@@ -29,15 +29,51 @@ class IndicatorWindowManager: IndicatorViewDelegate {
     private var resizeObserver: NSObjectProtocol?
     private var drainObserver: AnyCancellable?
 
-    private init() {}
+    // MARK: - Cursor caption mode
+
+    /// The current caret/field/pointer anchor in AppKit coordinates, refreshed while recording.
+    private var cursorAnchor: CursorCaptionAnchor?
+    /// Polls AX geometry off the main thread while a recording streams in cursor mode.
+    private var cursorAnchorTimer: Timer?
+    private var cursorProbeInFlight = false
+    /// What the view last told us it is drawing for the cursor mode.
+    private var cursorPresentation: CursorCaptionPresentation = .standard
+    private var cursorCardVisible = false
+    private var cursorHideTask: Task<Void, Never>?
+    private var cursorModeCancellable: AnyCancellable?
+    /// Set for an agent-panel take whose bubble must stay off screen; cursor caption respects it.
+    private var suppressIndicator = false
+
+    private init() {
+        // Settings changes the shared switch; react live so toggling mid-recording is predictable.
+        cursorModeCancellable = CursorCaptionMode.shared.$enabled
+            .dropFirst()
+            .removeDuplicates()
+            .sink { [weak self] _ in
+                Task { @MainActor in self?.cursorModeChanged() }
+            }
+    }
+
+    /// True while the window is presenting only the anchored caption (or hiding for it), not
+    /// the normal bubble stack or a status message. Derived from the recording state so it is
+    /// valid before the SwiftUI view reports its first presentation.
+    private var cursorPlacementActive: Bool {
+        guard CursorCaptionMode.shared.enabled, let viewModel else { return false }
+        return CursorCaptionState.presentation(enabled: true,
+                                               state: viewModel.state,
+                                               hasWords: true,
+                                               isConfirmingCancel: false).isCursorOnly
+    }
     
     /// Set for a recording started from the agent panel, which shows its own controls: the
     /// bubble is set up as usual, but kept off screen. Read once, by the next `show`.
     var hideNextBubble = false
 
-    func show(nearPoint point: NSPoint? = nil) -> IndicatorViewModel {
+    func show(nearPoint point: NSPoint? = nil,
+              cursorAnchor anchor: CursorCaptionAnchor? = nil) -> IndicatorViewModel {
         let offScreen = hideNextBubble
         hideNextBubble = false
+        suppressIndicator = offScreen
         
         KeyboardShortcuts.enable(.escape)
 
@@ -76,9 +112,14 @@ class IndicatorWindowManager: IndicatorViewDelegate {
         // runs animated on macOS 26 (NSHostingView.updateAnimatedWindowSize) and recurses into
         // layout until the main-thread stack overflows — the #11/#15/#19 crash.
         let hostingController = NSHostingController(
-            rootView: IndicatorWindow(viewModel: newViewModel) { [weak self] size, belowBubble in
-                self?.resizeToContent(size, belowBubble: belowBubble)
-            }
+            rootView: IndicatorWindow(
+                viewModel: newViewModel,
+                onContentResize: { [weak self] size, belowBubble in
+                    self?.resizeToContent(size, belowBubble: belowBubble)
+                },
+                onCursorPresentation: { [weak self] presentation in
+                    self?.cursorPresentationChanged(presentation)
+                })
             // Read once per presentation rather than observed: the bubble is short-lived, and a
             // size change mid-recording would resize the window under the user (#80).
             .environment(\.appTextScale, AppPreferences.shared.textScale)
@@ -112,10 +153,17 @@ class IndicatorWindowManager: IndicatorViewDelegate {
         // here left the panel click-through while the editor's buttons were on screen: every
         // click fell through to the app underneath.
         let layout = IndicatorLayout.load(from: AppPreferences.shared.indicatorLayout)
-        window?.ignoresMouseEvents = !Self.needsMouseEvents(
-            position: AppPreferences.shared.indicatorPosition,
-            showsStop: layout.contains(.stopButton),
-            showsCancel: layout.contains(.cancelButton))
+        if CursorCaptionMode.shared.enabled {
+            // Cursor mode is a visual overlay only: no pill, no controls, clicks pass through.
+            window?.ignoresMouseEvents = true
+            self.cursorAnchor = anchor ?? fallbackCursorAnchor()
+            if !offScreen { startCursorAnchorWatch() }
+        } else {
+            window?.ignoresMouseEvents = !Self.needsMouseEvents(
+                position: AppPreferences.shared.indicatorPosition,
+                showsStop: layout.contains(.stopButton),
+                showsCancel: layout.contains(.cancelButton))
+        }
 
         if let window = window, let screen = targetScreen {
             let screenFrame = screen.frame
@@ -213,6 +261,12 @@ class IndicatorWindowManager: IndicatorViewDelegate {
     /// Takes the previous take's panel off screen along with everything observing it.
     private func retireWindow() {
         if let resizeObserver { NotificationCenter.default.removeObserver(resizeObserver) }
+        stopCursorAnchorWatch()
+        cursorHideTask?.cancel()
+        cursorHideTask = nil
+        cursorCardVisible = false
+        cursorPresentation = .standard
+        cursorAnchor = nil
         belowBubble = 0
         if let dragObserver { NotificationCenter.default.removeObserver(dragObserver) }
         resizeObserver = nil
@@ -231,6 +285,7 @@ class IndicatorWindowManager: IndicatorViewDelegate {
     /// else it stays a roomy placeholder, since the size there depends on text nobody has laid
     /// out yet and `resizeToContent` settles it a frame later.
     private func seedSize(for cutout: CGSize?) -> NSSize {
+        if CursorCaptionMode.shared.enabled { return NSSize(width: 220, height: 70) }
         guard AppPreferences.shared.indicatorPosition == "notch",
               let geometry = NotchGeometry.measure(
                 cutout: cutout,
@@ -289,6 +344,10 @@ class IndicatorWindowManager: IndicatorViewDelegate {
     /// shows a message (no control out) go click-through again, unless the bubble is draggable.
     func setGlassControlsTucked(_ tucked: Bool) {
         guard let window else { return }
+        if cursorPlacementActive {
+            window.ignoresMouseEvents = true
+            return
+        }
         let layout = IndicatorLayout.load(from: AppPreferences.shared.indicatorLayout)
         let position = AppPreferences.shared.indicatorPosition
         let needs = Self.needsMouseEvents(position: position,
@@ -311,7 +370,8 @@ class IndicatorWindowManager: IndicatorViewDelegate {
     /// gesture's own, since the view moves with the window and its coordinates move with it.
     /// The window's move notification then keeps the bubble there for the rest of the take.
     func dragBubble() {
-        guard let window, Self.isDraggable(position: AppPreferences.shared.indicatorPosition) else { return }
+        guard let window, !cursorPlacementActive,
+              Self.isDraggable(position: AppPreferences.shared.indicatorPosition) else { return }
         let pointer = NSEvent.mouseLocation
         let start = dragStart ?? (pointer, window.frame.origin)
         dragStart = start
@@ -352,6 +412,10 @@ class IndicatorWindowManager: IndicatorViewDelegate {
     }
 
     private func reposition(window: NSWindow, screen: NSScreen) {
+        if cursorPlacementActive {
+            repositionCursor(window)
+            return
+        }
         let origin = Self.anchoredOrigin(
             windowSize: window.frame.size,
             anchorCenterX: anchorCenterX,
@@ -362,6 +426,136 @@ class IndicatorWindowManager: IndicatorViewDelegate {
             screenFrame: screen.frame)
         lastPlacedOrigin = origin
         window.setFrameOrigin(origin)
+    }
+
+    // MARK: - Cursor caption placement and mode switching
+
+    private func fallbackCursorAnchor() -> CursorCaptionAnchor {
+        let screens = NSScreen.screens
+        let primaryMaxY = screens.first?.frame.maxY ?? 0
+        let fallbackVisible = (NSScreen.main ?? screens.first)?.visibleFrame
+            ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+        return CursorCaptionGeometry.anchor(caretAX: nil,
+                                            fieldAX: nil,
+                                            mouse: NSEvent.mouseLocation,
+                                            primaryScreenMaxY: primaryMaxY,
+                                            fallbackVisibleFrame: fallbackVisible)
+    }
+
+    private func repositionCursor(_ window: NSWindow) {
+        guard let anchor = cursorAnchor else { return }
+        let screens = NSScreen.screens.map {
+            CursorCaptionScreen(frame: $0.frame, visibleFrame: $0.visibleFrame)
+        }
+        guard let screen = CursorCaptionGeometry.screen(containing: anchor, screens: screens) else { return }
+        let origin = CursorCaptionGeometry.cardOrigin(anchor: anchor,
+                                                      cardSize: window.frame.size,
+                                                      screen: screen)
+        lastPlacedOrigin = origin
+        window.setFrameOrigin(origin)
+    }
+
+    private func startCursorAnchorWatch() {
+        guard cursorAnchorTimer == nil else { return }
+        cursorAnchorTimer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: true) { [weak self] _ in
+            Task { @MainActor in await self?.pollCursorAnchor() }
+        }
+    }
+
+    private func stopCursorAnchorWatch() {
+        cursorAnchorTimer?.invalidate()
+        cursorAnchorTimer = nil
+    }
+
+    private func pollCursorAnchor() async {
+        guard cursorPlacementActive, viewModel?.state == .recording, !cursorProbeInFlight else { return }
+        cursorProbeInFlight = true
+        let anchor = await CursorCaptionAnchorProbe.currentAnchorAsync()
+        cursorProbeInFlight = false
+        guard cursorPlacementActive, viewModel?.state == .recording else { return }
+        guard anchor != cursorAnchor else { return }
+        cursorAnchor = anchor
+        if let window, cursorCardVisible {
+            repositionCursor(window)
+        }
+    }
+
+    /// Called by the hosted SwiftUI view whenever the cursor/standard presentation changes.
+    private func cursorPresentationChanged(_ presentation: CursorCaptionPresentation) {
+        cursorPresentation = presentation
+        guard let window, !suppressIndicator else {
+            cursorCardVisible = false
+            return
+        }
+        if presentation.isCursorOnly {
+            window.ignoresMouseEvents = true
+            if presentation.showsAnchoredCard {
+                cursorCardVisible = true
+                cursorHideTask?.cancel()
+                cursorHideTask = nil
+                window.orderFrontRegardless()
+                repositionCursor(window)
+            } else {
+                cursorCardVisible = false
+                scheduleCursorHideIfNeeded()
+            }
+        } else {
+            cursorCardVisible = false
+            cursorHideTask?.cancel()
+            cursorHideTask = nil
+            let layout = IndicatorLayout.load(from: AppPreferences.shared.indicatorLayout)
+            let needs = Self.needsMouseEvents(position: AppPreferences.shared.indicatorPosition,
+                                              showsStop: layout.contains(.stopButton),
+                                              showsCancel: layout.contains(.cancelButton))
+            window.ignoresMouseEvents = !needs
+            if viewModel != nil { window.orderFrontRegardless() }
+        }
+    }
+
+    /// Lets the card materialise out before taking the window off screen, so stop/cancel/empty
+    /// leave nothing behind but also do not cut the last words off abruptly.
+    private func scheduleCursorHideIfNeeded() {
+        cursorHideTask?.cancel()
+        let panel = window
+        cursorHideTask = Task { @MainActor [weak self, weak panel] in
+            try? await Task.sleep(for: .milliseconds(360))
+            guard !Task.isCancelled else { return }
+            guard let self, self.viewModel != nil, self.cursorPresentation.isCursorOnly,
+                  !self.cursorPresentation.showsAnchoredCard else { return }
+            if self.window === panel { panel?.orderOut(nil) }
+        }
+    }
+
+    private func cursorModeChanged() {
+        guard viewModel != nil, !suppressIndicator else { return }
+        let enabled = CursorCaptionMode.shared.enabled
+        if enabled {
+            cursorAnchor = CursorCaptionAnchorProbe.currentAnchor()
+            startCursorAnchorWatch()
+            window?.ignoresMouseEvents = true
+            if cursorPlacementActive, let window, cursorCardVisible, !suppressIndicator {
+                repositionCursor(window)
+            }
+        } else {
+            stopCursorAnchorWatch()
+            cursorHideTask?.cancel()
+            cursorHideTask = nil
+            cursorCardVisible = false
+            cursorPresentation = .standard
+            if let window {
+                let layout = IndicatorLayout.load(from: AppPreferences.shared.indicatorLayout)
+                let needs = Self.needsMouseEvents(position: AppPreferences.shared.indicatorPosition,
+                                                  showsStop: layout.contains(.stopButton),
+                                                  showsCancel: layout.contains(.cancelButton))
+                window.ignoresMouseEvents = !needs
+                if let screen = window.screen ?? NSScreen.main ?? NSScreen.screens.first {
+                    reposition(window: window, screen: screen)
+                }
+                if !suppressIndicator, viewModel?.isVisible == true {
+                    window.orderFrontRegardless()
+                }
+            }
+        }
     }
 
     /// Where the panel goes for the current window size and content.
@@ -507,6 +701,10 @@ class IndicatorWindowManager: IndicatorViewDelegate {
         KeyboardShortcuts.disable(.escape)
         drainObserver?.cancel()
         drainObserver = nil
+        stopCursorAnchorWatch()
+        cursorHideTask?.cancel()
+        cursorHideTask = nil
+        cursorCardVisible = false
 
         Task {
             guard let viewModel = self.viewModel else { return }

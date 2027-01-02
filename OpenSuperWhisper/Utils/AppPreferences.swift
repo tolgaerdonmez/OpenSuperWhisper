@@ -474,6 +474,12 @@ final class AppPreferences {
     @UserDefault(key: "liveTranscriptionEnabled", defaultValue: false)
     var liveTranscriptionEnabled: Bool
 
+    /// Show the streaming transcription at the focused text input or pointer instead of under
+    /// the floating bubble. Off by default; visual only, and needs Live text plus a streaming
+    /// engine. Persisted so it stays on across launches once chosen.
+    @UserDefault(key: "cursorStreamingCaption", defaultValue: false)
+    var cursorStreamingCaption: Bool
+
     @UserDefault(key: "hasCompletedOnboarding", defaultValue: false)
     var hasCompletedOnboarding: Bool
 

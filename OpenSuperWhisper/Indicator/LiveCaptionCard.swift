@@ -55,6 +55,9 @@ struct IndicatorLiveCaptionCard: View {
     /// Whether the card should be on screen. When false, the card materialises out with its last
     /// words still laid out, then collapses after the glass transition.
     var visible: Bool
+    /// Top padding inside the card's own stack. Attached under the pill it is the gap between
+    /// them; standalone at the cursor the window itself already carries that gap, so it is 0.
+    var topInset: CGFloat
 
     @Environment(\.textScaleFactor) private var scale
     @State private var rendered: RenderedText?
@@ -68,12 +71,14 @@ struct IndicatorLiveCaptionCard: View {
 
     private static let collapseDelay: TimeInterval = 0.3
 
-    init(confirmed: String, volatile: String, style: Style, minWidth: CGFloat, visible: Bool = true) {
+    init(confirmed: String, volatile: String, style: Style, minWidth: CGFloat,
+         visible: Bool = true, topInset: CGFloat = LiveCaptionCardLayout.spacing) {
         self.confirmed = confirmed
         self.volatile = volatile
         self.style = style
         self.minWidth = minWidth
         self.visible = visible
+        self.topInset = topInset
         let hasWords = !confirmed.isEmpty || !volatile.isEmpty
         _rendered = State(initialValue: hasWords ? RenderedText(confirmed: confirmed, volatile: volatile) : nil)
         // When a caller hands the card words already (previews, direct use), show them on the
@@ -90,7 +95,7 @@ struct IndicatorLiveCaptionCard: View {
         ZStack {
             if let rendered {
                 card(rendered)
-                    .padding(.top, LiveCaptionCardLayout.spacing)
+                    .padding(.top, topInset)
             }
         }
         .onAppear { updateVisibility() }

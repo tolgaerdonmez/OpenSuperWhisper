@@ -556,15 +556,24 @@ class ShortcutManager {
                 }
                 let cursorPosition = FocusUtils.getCurrentCursorPosition()
                 var caret: CGRect? = nil
-                // Only "cursor" mode needs the caret; other positions anchor to
-                // screen geometry, so skip the synchronous AX caret query (a
-                // main-thread hang risk) when its result would be discarded.
-                if FocusUtils.shouldAnchorToCaret(indicatorPosition: AppPreferences.shared.indicatorPosition) {
+                var cursorAnchor: CursorCaptionAnchor? = nil
+                if CursorCaptionMode.shared.enabled {
+                    // The new cursor-caption mode always anchors to the focused field/caret, or
+                    // the pointer fallback, whatever the bubble's own position preset is.
+                    cursorAnchor = Diag.measure("cursorCaptionAnchor") {
+                        CursorCaptionAnchorProbe.currentAnchor()
+                    }
+                } else if FocusUtils.shouldAnchorToCaret(indicatorPosition: AppPreferences.shared.indicatorPosition) {
+                    // Only "cursor" mode needs the caret; other positions anchor to
+                    // screen geometry, so skip the synchronous AX caret query (a
+                    // main-thread hang risk) when its result would be discarded.
                     caret = Diag.measure("getCaretRect") { FocusUtils.getCaretRect() }
                 }
-                let indicatorPoint: NSPoint? = caret.map { FocusUtils.convertAXPointToCocoa($0.origin) } ?? cursorPosition
+                let indicatorPoint: NSPoint? = cursorAnchor.map { NSPoint(x: $0.rect.midX, y: $0.rect.midY) }
+                    ?? caret.map { FocusUtils.convertAXPointToCocoa($0.origin) }
+                    ?? cursorPosition
                 let vm = Diag.measure("IndicatorWindowManager.show") {
-                    IndicatorWindowManager.shared.show(nearPoint: indicatorPoint)
+                    IndicatorWindowManager.shared.show(nearPoint: indicatorPoint, cursorAnchor: cursorAnchor)
                 }
                 Diag.measure("vm.startRecording") { vm.startRecording(recorderStarted: recorderStarted) }
                 self.activeVm = vm
