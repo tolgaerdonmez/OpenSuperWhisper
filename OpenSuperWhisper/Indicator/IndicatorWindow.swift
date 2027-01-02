@@ -663,22 +663,17 @@ struct IndicatorWindow: View {
     }
 
     /// `nil` means "as wide as the contents". The notch keeps a fixed width because it is
-    /// imitating a piece of hardware, and the live caption keeps one because text of unknown
-    /// length would otherwise resize the window on every word. A plain recording bubble sizes
-    /// itself: a fixed 200pt left a waveform-only layout stranded at the left of an
-    /// empty pill.
+    /// imitating a piece of hardware, and its live-caption apron widens it. A plain recording
+    /// bubble sizes itself: the live words now live in their own card above the pill, so no
+    /// unknown-length text needs a fixed width on the row.
     private var bubbleWidth: CGFloat? {
-        let hasCaption = showsLiveText
         if isNotchMode {
-            return (hasCaption ? max(notch.width, 440) : notch.width) + buttonExtraWidth + meterWidthAllowance
+            return (showsLiveText ? max(notch.width, 440) : notch.width) + buttonExtraWidth + meterWidthAllowance
         }
         // The cancel confirmation replaces everything with one short line, and it must be
         // readable whatever was there before: a width chosen for a caption or a meter has no
         // reason to fit it. Hug the sentence instead.
         if viewModel.isConfirmingCancel { return nil }
-
-        let live = viewModel.state == .recording && IndicatorViewModel.shouldUseLiveStreaming
-        if live && hasCaption { return 380 + buttonExtraWidth + meterWidthAllowance }
         // Decoding draws the same elements as recording, so it sizes to its content the same
         // way. Pinning it to 200 made the bubble jump wider the moment the user stopped
         // talking. The fixed width is for the message states below, which are prose.
@@ -844,15 +839,6 @@ struct IndicatorWindow: View {
     /// The pill's centre elements (waveform / label) in the user's configured order.
     private var glassCenter: [BubbleCenterElement] { layout.glassCenter }
 
-    /// The live caption as one string: the confirmed part primary, the still-streaming tail dimmed.
-    private var liveCaption: AttributedString {
-        var confirmed = AttributedString(streaming.confirmedText)
-        var volatile = AttributedString((streaming.confirmedText.isEmpty ? "" : " ") + streaming.volatileText)
-        volatile.foregroundColor = .secondary
-        confirmed.append(volatile)
-        return confirmed
-    }
-
     private var silenceWarning: AttributedString {
         var warning = AttributedString("⚠︎ " + String(localized: "No sound detected. Is your microphone on?"))
         warning.foregroundColor = .orange
@@ -862,56 +848,63 @@ struct IndicatorWindow: View {
     @available(macOS 26.0, *)
     private var glassBubbleContent: some View {
         let hasText = showsLiveText
-        // The capsule beside the waveform carries the live text, or, when the microphone hears
-        // nothing at all, a warning in its place: words would mean there is sound.
-        let warnsOfSilence = viewModel.state == .recording && viewModel.hearsNothing && !hasText
-        let showsCaption = viewModel.state == .recording && (hasText || warnsOfSilence)
-        // The caption gets its own glass shape beside the pill, or the label's place when the pill
-        // has nothing else to show, so a layout without the label still needs that slot while
-        // text streams in (the legacy bubble shows the caption regardless).
-        let center = showsCaption && !glassCenter.contains(.label) ? glassCenter + [.label] : glassCenter
+        // A motionless microphone still borrows the pill's caption slot for its warning: words
+        // would mean there is sound, and the transcription card has nothing to show yet.
+        let warnsOfSilence = viewModel.state == .recording && viewModel.hearsNothing
+            && !hasText && !viewModel.isConfirmingCancel
+        let showsTextCard = viewModel.state == .recording && hasText && !viewModel.isConfirmingCancel
+        let center = warnsOfSilence && !glassCenter.contains(.label) ? glassCenter + [.label] : glassCenter
         let viewModel = viewModel
-        return RecordingBubble(
-            phase: glassPhase,
-            showDot: layout.contains(.dot),
-            center: center,
-            labelText: glassLabel,
-            caption: showsCaption ? (warnsOfSilence ? silenceWarning : liveCaption) : nil,
-            bands: spectrum.bands,
-            blinking: viewModel.isBlinking,
-            waveformHeight: meterHeight,
-            size: glassBubbleSize,
-            glass: .regular,
-            // Show/hide is the glass's own materialize, driven from here. No scale/blur/opacity
-            // around it: the system composites glass on its own layer and ignores those, so they
-            // would animate the content apart from the glass.
-            visible: viewModel.isVisible,
-            countdown: viewModel.isConfirmingCancel ? IndicatorViewModel.cancelConfirmationWindow : nil,
-            onStop: layout.contains(.stopButton) ? { ShortcutManager.shared.stopTakeFromBubble() } : nil,
-            // Recording: discard the take. Transcribing: throw the transcription away, as the
-            // legacy cancel does — changing your mind while a slow model works is the point.
-            onCancel: layout.contains(.cancelButton) ? {
-                if viewModel.state == .decoding {
-                    DictationPipeline.shared.discardEverything()
-                } else {
-                    IndicatorWindowManager.shared.stopForce()
-                }
-            } : nil,
-            // The legacy buttons' tooltips, so both themes say the same thing in every language.
-            stopLabel: String(localized: "Finish recording"),
-            cancelLabel: viewModel.state == .decoding
-                ? String(localized: "Throw this transcription away")
-                : String(localized: "Discard recording"),
-            emergeOnAppear: true
-        )
-        // Its natural size, not the window's: GlassEffectContainer takes whatever it is offered, so
-        // unfixed it measured as the 380×120 seed canvas and the window never shrank to the bubble
-        // — leaving a big invisible panel that, with the buttons on, swallowed clicks around it.
+        return VStack(spacing: 8) {
+            if showsTextCard {
+                IndicatorLiveCaptionCard(confirmed: streaming.confirmedText,
+                                         volatile: streaming.volatileText,
+                                         style: .liquidGlass)
+            }
+            RecordingBubble(
+                phase: glassPhase,
+                showDot: layout.contains(.dot),
+                center: center,
+                labelText: glassLabel,
+                caption: warnsOfSilence ? silenceWarning : nil,
+                bands: spectrum.bands,
+                blinking: viewModel.isBlinking,
+                waveformHeight: meterHeight,
+                size: glassBubbleSize,
+                glass: .regular,
+                // Show/hide is the glass's own materialize, driven from here. No scale/blur/opacity
+                // around it: the system composites glass on its own layer and ignores those, so they
+                // would animate the content apart from the glass.
+                visible: viewModel.isVisible,
+                countdown: viewModel.isConfirmingCancel ? IndicatorViewModel.cancelConfirmationWindow : nil,
+                onStop: layout.contains(.stopButton) ? { ShortcutManager.shared.stopTakeFromBubble() } : nil,
+                // Recording: discard the take. Transcribing: throw the transcription away, as the
+                // legacy cancel does — changing your mind while a slow model works is the point.
+                onCancel: layout.contains(.cancelButton) ? {
+                    if viewModel.state == .decoding {
+                        DictationPipeline.shared.discardEverything()
+                    } else {
+                        IndicatorWindowManager.shared.stopForce()
+                    }
+                } : nil,
+                // The legacy buttons' tooltips, so both themes say the same thing in every language.
+                stopLabel: String(localized: "Finish recording"),
+                cancelLabel: viewModel.state == .decoding
+                    ? String(localized: "Throw this transcription away")
+                    : String(localized: "Discard recording"),
+                emergeOnAppear: true
+            )
+            // Its natural size, not the window's: GlassEffectContainer takes whatever it is offered, so
+            // unfixed it measured as the 380×120 seed canvas and the window never shrank to the bubble
+            // — leaving a big invisible panel that, with the buttons on, swallowed clicks around it.
+            .fixedSize()
+        }
         .fixedSize()
         // Measure for the manual window sizing. Read directly rather than through
         // `IndicatorContentSizeKey`: through the preference the glass bubble's size arrived as
         // .zero (the GeometryReader saw 268×37, the handler got 0×0), so the window stayed at its
-        // seed size.
+        // seed size. The card above the pill is part of this measurement too, so the window grows
+        // upward when the first words arrive.
         .onGeometryChange(for: CGSize.self) { $0.size } action: { size in onContentResize(size) }
         // Animated, so the glass materialises in instead of popping.
         .onAppear { withAnimation(RecordingBubble.appear) { viewModel.isVisible = true } }
@@ -930,7 +923,101 @@ struct IndicatorWindow: View {
     }
 
     @ViewBuilder private var legacyBubble: some View {
+        legacyChrome(
+            Group {
+                if viewModel.state == .recording && !viewModel.isConfirmingCancel {
+                    if isNotchMode {
+                        notchRecordingBubble
+                    } else {
+                        legacyRecordingBubble
+                    }
+                } else {
+                    legacyMessageBubble
+                }
+            }
+        )
+    }
 
+    /// The recording row: the elements the user chose, in their order, with the trailing controls.
+    private var legacyRecordingRow: some View {
+        HStack(alignment: .center, spacing: 10) {
+            ForEach(layout.leading) { element in
+                IndicatorElementView(element: element,
+                                     bands: spectrum.bands,
+                                     meterHeight: meterHeight,
+                                     isBlinking: viewModel.isBlinking,
+                                     isLatched: viewModel.isLatched,
+                                     queued: pipeline.pendingCount)
+            }
+            if !layout.trailing.isEmpty {
+                Spacer(minLength: 8)
+                HStack(spacing: 8) {
+                    ForEach(layout.trailing) { element in
+                        IndicatorElementView(element: element,
+                                             bands: spectrum.bands,
+                                             meterHeight: meterHeight,
+                                             isBlinking: viewModel.isBlinking,
+                                             isLatched: viewModel.isLatched,
+                                             queued: pipeline.pendingCount)
+                    }
+                }
+            }
+        }
+    }
+
+    /// The non-notch legacy bubble: the ordinary pill keeps every element the user configured,
+    /// and the live words sit in their own card above it (nothing but the transcription inside).
+    private var legacyRecordingBubble: some View {
+        let pillShape = AnyShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+        return VStack(spacing: 8) {
+            if showsLiveText {
+                IndicatorLiveCaptionCard(confirmed: streaming.confirmedText,
+                                         volatile: streaming.volatileText,
+                                         style: .legacy)
+            }
+            legacyRecordingRow
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, 16 * scale)
+                .padding(.vertical, 7 * scale)
+                .frame(minHeight: 36 * scale)
+                .frame(minWidth: 76 * scale)
+                .background { BubbleSurface(shape: pillShape) }
+                .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+        }
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    /// The Notch preset on a screen without a cutout: the drawn black silhouette keeps its band,
+    /// and the live words hang below in the same pinned 3-line `LiveCaptionText` apron the
+    /// physical notch uses. It replaces the old unbounded inline caption.
+    private var notchRecordingBubble: some View {
+        let shape = NotchShape(topRadius: notch.topRadius, bottomRadius: notch.bottomRadius)
+        return VStack(spacing: 0) {
+            legacyRecordingRow
+                .padding(.horizontal, 22)
+                .padding(.vertical, 10)
+                .frame(width: bubbleWidth)
+                .frame(minHeight: notch.height)
+            if showsLiveText {
+                LiveCaptionText(confirmed: streaming.confirmedText, volatile: streaming.volatileText)
+                    .padding(.horizontal, 18)
+                    .padding(.top, 5)
+                    .padding(.bottom, 12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .frame(width: bubbleWidth)
+        .background {
+            shape
+                .fill(.black)
+                .shadow(color: .black.opacity(0.35), radius: 8, x: 0, y: 3)
+        }
+        .clipShape(shape)
+    }
+
+    /// Every other state still draws as one surface: connecting, decoding, messages, idle and the
+    /// cancel confirmation.
+    @ViewBuilder private var legacyMessageBubble: some View {
         // Notch mode uses the real notch silhouette (concave top wings + rounded bottom).
         // Everywhere else a 24pt rounded rect: a one-line bubble reads as a capsule anyway (the
         // radius clamps to half its height), and unlike a capsule it does not clip the corners of
@@ -951,64 +1038,16 @@ struct IndicatorWindow: View {
                         .scaledFont(size: 13, weight: .semibold)
                 }                
             case .recording:
+                // Normal recording is drawn by the card + pill branches above; only the cancel
+                // confirmation takes over the whole bubble like this.
                 if viewModel.isConfirmingCancel {
-                    // Takes over the whole bubble, above the meter and above a live caption
-                    // alike. It used to live inside the no-caption branch only, so on an engine
-                    // that streams text the first Esc looked like nothing had happened and the
-                    // second one threw the dictation away unannounced.
                     Text("Press Esc to cancel")
                         .scaledFont(size: 12, weight: .semibold)
                         .foregroundColor(.orange)
                         .lineLimit(1)
                         .fixedSize()
                         .transition(.opacity)
-                } else if !showsLiveText {
-                    // Before any text arrives, just the dot + label, vertically centered.
-                    HStack(alignment: .center, spacing: 10) {
-                        ForEach(layout.leading) { element in
-                            IndicatorElementView(element: element,
-                                                 bands: spectrum.bands,
-                                                 meterHeight: meterHeight,
-                                                 isBlinking: viewModel.isBlinking,
-                                                 isLatched: viewModel.isLatched,
-                                                 queued: pipeline.pendingCount)
-                        }
-                        if !layout.trailing.isEmpty {
-                            Spacer(minLength: 8)
-                            HStack(spacing: 8) {
-                                ForEach(layout.trailing) { element in
-                                    IndicatorElementView(element: element,
-                                                         bands: spectrum.bands,
-                                                         meterHeight: meterHeight,
-                                                         isBlinking: viewModel.isBlinking,
-                                                         isLatched: viewModel.isLatched,
-                                                         queued: pipeline.pendingCount)
-                                }
-                            }
-                        }
-                    }
-                    .animation(.easeInOut(duration: 0.2), value: viewModel.isConfirmingCancel)
-                } else {
-                    // Once text starts, drop the label: just the dot + the text, which grows
-                    // (the window resizes to fit it) so everything stays visible.
-                    // Center-aligned: with the (taller) on-bubble buttons enabled, .top
-                    // alignment pinned a single caption line above the vertical middle.
-                    HStack(alignment: .center, spacing: 10) {
-                        RecordingIndicator(isBlinking: viewModel.isBlinking, isLatched: viewModel.isLatched)
-                            .frame(width: 16)
-                        (Text(streaming.confirmedText).foregroundColor(.primary)
-                            + Text(streaming.confirmedText.isEmpty ? "" : " ")
-                            + Text(streaming.volatileText).foregroundColor(.secondary))
-                            .scaledFont(size: 14)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .frame(width: 300, alignment: .leading)
-                        if anyIndicatorButton {
-                            Spacer(minLength: 8)
-                            indicatorControls
-                        }
-                    }
                 }
-
             case .decoding:
                 // Built from the user's own layout so the bubble keeps its shape: whoever chose
                 // the meter gets a spinner of the same width, whoever chose the label gets
@@ -1096,33 +1135,40 @@ struct IndicatorWindow: View {
             }
         }
         .clipShape(rect)
-        // Measure the bubble here, *before* the entrance transforms below, so the reported size is
-        // the real layout size (scaleEffect/offset are render-only and don't affect this).
-        .background(
-            GeometryReader { proxy in
-                Color.clear.preference(key: IndicatorContentSizeKey.self, value: proxy.size)
+    }
+
+    /// Sizing preference and entrance shared by every legacy layout.
+    private func legacyChrome<Content: View>(_ content: Content) -> some View {
+        content
+            // Measure the bubble here, *before* the entrance transforms below, so the reported
+            // size is the real layout size (scaleEffect/offset are render-only and don't affect
+            // this).
+            .background(
+                GeometryReader { proxy in
+                    Color.clear.preference(key: IndicatorContentSizeKey.self, value: proxy.size)
+                }
+            )
+            .environment(\.colorScheme, isNotchMode ? .dark : colorScheme)
+            // Notch drops in from the top edge; the others rise from below. (The Liquid Glass
+            // bubble never reaches here: it has its own materialize entrance in
+            // `glassBubbleContent`.)
+            .scaleEffect(viewModel.isVisible ? 1 : (isNotchMode ? 0.85 : 0.5), anchor: isNotchMode ? .top : .center)
+            .offset(y: viewModel.isVisible ? 0 : (isNotchMode ? -20 : 20))
+            .opacity(viewModel.isVisible ? 1 : 0)
+            .animation(.spring(response: 0.35, dampingFraction: 0.72), value: viewModel.isVisible)
+            // The hosting window is sized by the manager from this preference (NOT by SwiftUI's
+            // `.preferredContentSize` auto-resize). That auto-resize runs *animated* whenever any
+            // SwiftUI animation transaction is active during a layout pass (NSHostingView
+            // .updateAnimatedWindowSize), and on macOS 26 the animated resize re-enters layout and
+            // recurses until the main-thread stack overflows — the crash in #11/#15/#19. Driving
+            // the size ourselves, non-animated, makes that recursion impossible, so the entrance
+            // spring and the blinking dot above are free to animate without risk.
+            .onPreferenceChange(IndicatorContentSizeKey.self) { size in
+                onContentResize(size)
             }
-        )
-        .environment(\.colorScheme, isNotchMode ? .dark : colorScheme)
-        // Notch drops in from the top edge; the others rise from below. (The Liquid Glass bubble
-        // never reaches here: it has its own materialize entrance in `glassBubbleContent`.)
-        .scaleEffect(viewModel.isVisible ? 1 : (isNotchMode ? 0.85 : 0.5), anchor: isNotchMode ? .top : .center)
-        .offset(y: viewModel.isVisible ? 0 : (isNotchMode ? -20 : 20))
-        .opacity(viewModel.isVisible ? 1 : 0)
-        .animation(.spring(response: 0.35, dampingFraction: 0.72), value: viewModel.isVisible)
-        // The hosting window is sized by the manager from this preference (NOT by SwiftUI's
-        // `.preferredContentSize` auto-resize). That auto-resize runs *animated* whenever any
-        // SwiftUI animation transaction is active during a layout pass (NSHostingView
-        // .updateAnimatedWindowSize), and on macOS 26 the animated resize re-enters layout and
-        // recurses until the main-thread stack overflows — the crash in #11/#15/#19. Driving the
-        // size ourselves, non-animated, makes that recursion impossible, so the entrance spring
-        // and the blinking dot above are free to animate without risk.
-        .onPreferenceChange(IndicatorContentSizeKey.self) { size in
-            onContentResize(size)
-        }
-        .onAppear {
-            viewModel.isVisible = true
-        }
+            .onAppear {
+                viewModel.isVisible = true
+            }
     }
 
     // MARK: - Around a real notch
