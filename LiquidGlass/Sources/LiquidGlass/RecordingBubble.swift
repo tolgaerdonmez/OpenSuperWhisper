@@ -155,7 +155,8 @@ public struct RecordingBubble: View {
     static let emerge = Animation.spring(duration: 0.34, bounce: 0.2)
     private static let stagger: Double = 0.04
     static let morphDuration: TimeInterval = 0.3
-    static let morph = Animation.spring(duration: morphDuration, bounce: 0.12)
+    /// The resize/morph spring shared by the bubble and the caption card attached below it.
+    public static let morph = Animation.spring(duration: morphDuration, bounce: 0.12)
 
     @Namespace private var ns
     /// The pill has materialised (first step of the entrance).
@@ -442,13 +443,7 @@ public struct RecordingBubble: View {
     }
 
     @ViewBuilder private func rimStroke<S: InsettableShape>(_ strength: Double, in shape: S) -> some View {
-        if strength > 0 {
-            shape.strokeBorder(
-                LinearGradient(colors: [.white.opacity(strength), .white.opacity(strength * 0.25),
-                                        .white.opacity(strength * 0.5)],
-                               startPoint: .top, endPoint: .bottom),
-                lineWidth: 1)
-        }
+        glassRimStroke(strength, in: shape)
     }
 
     // MARK: - Timing

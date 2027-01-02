@@ -16,9 +16,12 @@ class IndicatorWindowManager: IndicatorViewDelegate {
     var window: NSWindow?
     var viewModel: IndicatorViewModel?
 
-    // The window auto-sizes to its content (so the live caption pill grows with the text).
-    // We keep the bottom edge anchored near the caret so it grows upward, not over the caret.
+    // The window auto-sizes to its content. The PILL's bottom edge is anchored, not the
+    // window's: a live caption card hanging under the pill grows downward while the pill stays
+    // put. Earlier the card was above the pill, so the window's bottom edge was the pill's.
     private var anchorBottomY: CGFloat = 0
+    /// How far the content extends below the pill's bottom edge (the caption card's height).
+    private var belowBubble: CGFloat = 0
     private var anchorCenterX: CGFloat = 0
     // Notch mode anchors the *top* edge instead (the pill hangs from the screen top, growing down).
     private var anchorFromTop = false
@@ -73,8 +76,8 @@ class IndicatorWindowManager: IndicatorViewDelegate {
         // runs animated on macOS 26 (NSHostingView.updateAnimatedWindowSize) and recurses into
         // layout until the main-thread stack overflows — the #11/#15/#19 crash.
         let hostingController = NSHostingController(
-            rootView: IndicatorWindow(viewModel: newViewModel) { [weak self] size in
-                self?.resizeToContent(size)
+            rootView: IndicatorWindow(viewModel: newViewModel) { [weak self] size, belowBubble in
+                self?.resizeToContent(size, belowBubble: belowBubble)
             }
             // Read once per presentation rather than observed: the bubble is short-lived, and a
             // size change mid-recording would resize the window under the user (#80).
@@ -210,6 +213,7 @@ class IndicatorWindowManager: IndicatorViewDelegate {
     /// Takes the previous take's panel off screen along with everything observing it.
     private func retireWindow() {
         if let resizeObserver { NotificationCenter.default.removeObserver(resizeObserver) }
+        belowBubble = 0
         if let dragObserver { NotificationCenter.default.removeObserver(dragObserver) }
         resizeObserver = nil
         dragObserver = nil
@@ -243,9 +247,10 @@ class IndicatorWindowManager: IndicatorViewDelegate {
     /// NSHostingView's `.preferredContentSize` auto-resize, whose animated variant recurses into
     /// layout and overflows the main-thread stack on macOS 26 (#11/#15/#19). `setContentSize`
     /// snaps in a single pass, so no SwiftUI animation can ever drive a window resize.
-    private func resizeToContent(_ size: CGSize) {
+    private func resizeToContent(_ size: CGSize, belowBubble: CGFloat = 0) {
         guard let window, size.width > 1, size.height > 1 else { return }
         let newSize = NSSize(width: ceil(size.width), height: ceil(size.height))
+        self.belowBubble = min(max(0, belowBubble), newSize.height)
         let current = window.contentRect(forFrameRect: window.frame).size
         if abs(current.width - newSize.width) > 0.5 || abs(current.height - newSize.height) > 0.5 {
             window.setContentSize(newSize)
@@ -334,7 +339,9 @@ class IndicatorWindowManager: IndicatorViewDelegate {
             if let placed = lastPlacedOrigin,
                abs(placed.x - origin.x) < 1, abs(placed.y - origin.y) < 1 { return }
 
-            let anchor = CGPoint(x: panel.frame.midX, y: panel.frame.minY)
+            // The drag moves the whole window (pill + card below). Remember where the PILL was
+            // dropped, not the card's bottom edge, so the next take's pill lands there too.
+            let anchor = CGPoint(x: panel.frame.midX, y: panel.frame.minY + belowBubble)
             if Self.dropIsRemembered(position: AppPreferences.shared.indicatorPosition) {
                 AppPreferences.shared.indicatorCustomAnchor = anchor
             }
@@ -345,17 +352,43 @@ class IndicatorWindowManager: IndicatorViewDelegate {
     }
 
     private func reposition(window: NSWindow, screen: NSScreen) {
-        let w = window.frame.width
-        let h = window.frame.height
-        let screenFrame = screen.frame
-        let x = max(screenFrame.minX, min(anchorCenterX - w / 2, screenFrame.maxX - w))
-        // Notch mode pins the top edge (grows down); everything else pins the bottom (grows up).
-        let y = anchorFromTop
-            ? max(screenFrame.minY, anchorTopY - h)
-            : max(screenFrame.minY, min(anchorBottomY, screenFrame.maxY - h))
-        let origin = NSPoint(x: x, y: y)
+        let origin = Self.anchoredOrigin(
+            windowSize: window.frame.size,
+            anchorCenterX: anchorCenterX,
+            anchorBottomY: anchorBottomY,
+            belowBubble: belowBubble,
+            anchorFromTop: anchorFromTop,
+            anchorTopY: anchorTopY,
+            screenFrame: screen.frame)
         lastPlacedOrigin = origin
         window.setFrameOrigin(origin)
+    }
+
+    /// Where the panel goes for the current window size and content.
+    ///
+    /// Off the notch the PILL's bottom edge sits at `anchorBottomY`; a card hanging below the
+    /// pill pushes the window's bottom down by `belowBubble` rather than lifting the pill.
+    /// Growth is horizontal-centred on `anchorCenterX`, and the whole window is clamped to
+    /// the screen so a card near an edge is lifted/shifted back inside while staying attached.
+    nonisolated static func anchoredOrigin(windowSize: CGSize,
+                                           anchorCenterX: CGFloat,
+                                           anchorBottomY: CGFloat,
+                                           belowBubble: CGFloat,
+                                           anchorFromTop: Bool,
+                                           anchorTopY: CGFloat,
+                                           screenFrame: CGRect) -> NSPoint {
+        let w = windowSize.width
+        let h = windowSize.height
+        let x = max(screenFrame.minX, min(anchorCenterX - w / 2, screenFrame.maxX - w))
+        // Notch mode pins the top edge (grows down); everything else pins the pill's bottom.
+        let y: CGFloat
+        if anchorFromTop {
+            y = max(screenFrame.minY, anchorTopY - h)
+        } else {
+            let pillBottomOrigin = anchorBottomY - belowBubble
+            y = max(screenFrame.minY, min(pillBottomOrigin, screenFrame.maxY - h))
+        }
+        return NSPoint(x: x, y: y)
     }
 
     /// Briefly shows the indicator at the configured position (without recording) so the user

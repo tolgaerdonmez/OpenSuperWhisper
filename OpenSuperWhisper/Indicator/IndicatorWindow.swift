@@ -621,9 +621,11 @@ private struct IndicatorContentSizeKey: PreferenceKey {
 
 struct IndicatorWindow: View {
     @ObservedObject var viewModel: IndicatorViewModel
-    /// Called whenever the bubble's intrinsic size changes. The manager resizes the hosting
-    /// window to match, *non-animated* (see `.onPreferenceChange` below for why).
-    var onContentResize: (CGSize) -> Void = { _ in }
+    /// Called whenever the bubble's intrinsic size changes, along with how far below the pill
+    /// the content (the live caption card) extends. The manager resizes the hosting window to
+    /// match, *non-animated* (see `.onPreferenceChange` below for why), and anchors the pill's
+    /// bottom edge rather than the window's bottom so a card hanging below grows downward.
+    var onContentResize: (CGSize, CGFloat) -> Void = { _, _ in }
     @ObservedObject private var streaming = StreamingTranscriptionController.shared
     @ObservedObject private var notch = NotchTuning.shared
     // Surfaces how many earlier clips are still transcribing in the background, so starting a new
@@ -645,6 +647,11 @@ struct IndicatorWindow: View {
     /// new view) like the theme and text scale, so moving the slider mid-recording does not
     /// resize the bubble under the user.
     @State private var glassBubbleSize = CGFloat(AppPreferences.shared.glassBubbleSize)
+    /// The measured pill width, so the live caption card starts as narrow as the bubble.
+    @State private var indicatorPillWidth: CGFloat = 0
+    /// Last reported content size and the height of the card hanging below the pill.
+    @State private var indicatorContentSize: CGSize = .zero
+    @State private var indicatorCardBelow: CGFloat = 0
 
     /// Wider while live-recording so the growing caption fits inside the bubble; compact otherwise.
     /// Extra width for any enabled on-bubble buttons (Spacer 8 + a 24pt control each) so
@@ -703,6 +710,14 @@ struct IndicatorWindow: View {
             .buttonStyle(.plain)
             .pointerCursorOnHover()
             .help(help())
+    }
+
+    /// Keeps the measured layout values together and hands them to the window manager, which
+    /// anchors the pill rather than the card's bottom edge.
+    private func reportContentLayout(size: CGSize, belowBubble: CGFloat) {
+        if indicatorContentSize != size { indicatorContentSize = size }
+        if indicatorCardBelow != belowBubble { indicatorCardBelow = belowBubble }
+        onContentResize(size, belowBubble)
     }
 
     private var layout: IndicatorLayout {
@@ -855,12 +870,7 @@ struct IndicatorWindow: View {
         let showsTextCard = viewModel.state == .recording && hasText && !viewModel.isConfirmingCancel
         let center = warnsOfSilence && !glassCenter.contains(.label) ? glassCenter + [.label] : glassCenter
         let viewModel = viewModel
-        return VStack(spacing: 8) {
-            if showsTextCard {
-                IndicatorLiveCaptionCard(confirmed: streaming.confirmedText,
-                                         volatile: streaming.volatileText,
-                                         style: .liquidGlass)
-            }
+        return VStack(alignment: .center, spacing: 0) {
             RecordingBubble(
                 phase: glassPhase,
                 showDot: layout.contains(.dot),
@@ -898,14 +908,30 @@ struct IndicatorWindow: View {
             // unfixed it measured as the 380×120 seed canvas and the window never shrank to the bubble
             // — leaving a big invisible panel that, with the buttons on, swallowed clicks around it.
             .fixedSize()
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+                indicatorPillWidth = width
+            }
+
+            // The caption card hangs UNDER the pill, centered on the same axis. It starts at the
+            // pill's width and grows symmetrically from its centre up to its cap.
+            IndicatorLiveCaptionCard(confirmed: streaming.confirmedText,
+                                     volatile: streaming.volatileText,
+                                     style: .liquidGlass,
+                                     minWidth: indicatorPillWidth,
+                                     visible: showsTextCard && viewModel.isVisible)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                reportContentLayout(size: indicatorContentSize, belowBubble: height)
+            }
         }
         .fixedSize()
         // Measure for the manual window sizing. Read directly rather than through
         // `IndicatorContentSizeKey`: through the preference the glass bubble's size arrived as
         // .zero (the GeometryReader saw 268×37, the handler got 0×0), so the window stayed at its
-        // seed size. The card above the pill is part of this measurement too, so the window grows
-        // upward when the first words arrive.
-        .onGeometryChange(for: CGSize.self) { $0.size } action: { size in onContentResize(size) }
+        // seed size. The card below the pill is part of this measurement too, and how far it
+        // extends below the pill lets the manager keep the pill itself anchored.
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
+            reportContentLayout(size: size, belowBubble: indicatorCardBelow)
+        }
         // Animated, so the glass materialises in instead of popping.
         .onAppear { withAnimation(RecordingBubble.appear) { viewModel.isVisible = true } }
         // A message tucks both controls but keeps their (empty) slots: don't let them eat clicks.
@@ -966,23 +992,31 @@ struct IndicatorWindow: View {
     }
 
     /// The non-notch legacy bubble: the ordinary pill keeps every element the user configured,
-    /// and the live words sit in their own card above it (nothing but the transcription inside).
+    /// and the live words sit in their own card UNDER it (nothing but the transcription inside).
     private var legacyRecordingBubble: some View {
         let pillShape = AnyShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-        return VStack(spacing: 8) {
-            if showsLiveText {
-                IndicatorLiveCaptionCard(confirmed: streaming.confirmedText,
-                                         volatile: streaming.volatileText,
-                                         style: .legacy)
+        let pill = legacyRecordingRow
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 16 * scale)
+            .padding(.vertical, 7 * scale)
+            .frame(minHeight: 36 * scale)
+            .frame(minWidth: 76 * scale)
+            .background { BubbleSurface(shape: pillShape) }
+            .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+                indicatorPillWidth = width
             }
-            legacyRecordingRow
-                .fixedSize(horizontal: true, vertical: false)
-                .padding(.horizontal, 16 * scale)
-                .padding(.vertical, 7 * scale)
-                .frame(minHeight: 36 * scale)
-                .frame(minWidth: 76 * scale)
-                .background { BubbleSurface(shape: pillShape) }
-                .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+        return VStack(alignment: .center, spacing: 0) {
+            pill
+            IndicatorLiveCaptionCard(confirmed: streaming.confirmedText,
+                                     volatile: streaming.volatileText,
+                                     style: .legacy,
+                                     minWidth: indicatorPillWidth,
+                                     visible: showsLiveText)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                let below = viewModel.state == .recording && !viewModel.isConfirmingCancel ? height : 0
+                reportContentLayout(size: indicatorContentSize, belowBubble: below)
+            }
         }
         .fixedSize(horizontal: true, vertical: false)
     }
@@ -1164,7 +1198,9 @@ struct IndicatorWindow: View {
             // the size ourselves, non-animated, makes that recursion impossible, so the entrance
             // spring and the blinking dot above are free to animate without risk.
             .onPreferenceChange(IndicatorContentSizeKey.self) { size in
-                onContentResize(size)
+                let below = (!isNotchMode && viewModel.state == .recording && !viewModel.isConfirmingCancel)
+                    ? indicatorCardBelow : 0
+                reportContentLayout(size: size, belowBubble: below)
             }
             .onAppear {
                 viewModel.isVisible = true
@@ -1242,7 +1278,7 @@ struct IndicatorWindow: View {
         }
         .animation(.spring(response: 0.38, dampingFraction: 0.82), value: viewModel.isVisible)
         .onPreferenceChange(IndicatorContentSizeKey.self) { size in
-            onContentResize(size)
+            reportContentLayout(size: size, belowBubble: 0)
         }
         // Set here rather than inside the mask so the bubble's own layout has already settled,
         // unanimated, by the time this runs. That ordering is the whole trick: the height snaps,
